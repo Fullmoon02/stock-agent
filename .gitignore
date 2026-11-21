@@ -1,0 +1,16 @@
+# secrets
+.env
+*.env
+kis_devlp.yaml
+
+# python
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# local data
+*.db
+*.sqlite
+faiss_index/
+.gradio/
