@@ -1,0 +1,22 @@
+{
+  "demo_date": "2026-12-14",
+  "risk": {
+    "max_weight": 0.30,
+    "disclosure_lookback_days": 30,
+    "risk_report_types": ["유상증자", "전환사채", "신주인수권부사채", "투자경고"]
+  },
+  "watch": {
+    "surge_threshold_pct": 5.0,
+    "watchlist": ["999003"],
+    "tick_minutes": 30
+  },
+  "trade": {
+    "fee_rate": 0.00015,
+    "sell_tax_rate": 0.002
+  },
+  "research": {
+    "max_iterations": 3,
+    "timeout_seconds": 30
+  },
+  "disclaimer": "투자 판단과 책임은 본인에게 있습니다."
+}

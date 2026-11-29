@@ -1,0 +1,11 @@
+code,name,aliases,market,sector,invest_warning
+005930,삼성전자,삼전|삼성,KOSPI,반도체,N
+000660,SK하이닉스,하이닉스|SK하닉,KOSPI,반도체,N
+035420,NAVER,네이버,KOSPI,인터넷,N
+005380,현대차,현대자동차|현차,KOSPI,자동차,N
+035720,카카오,,KOSPI,인터넷,N
+051910,LG화학,엘지화학,KOSPI,화학,N
+999001,가상바이오,,KOSDAQ,제약·바이오,N
+999002,가상전자부품,,KOSDAQ,전자부품,N
+999003,가상테마주,,KOSDAQ,소프트웨어,Y
+999004,가상시세오류,,KOSDAQ,기타,N
