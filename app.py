@@ -5,6 +5,7 @@
 """
 import inspect
 import json
+import os
 import sys
 
 import gradio as gr
@@ -115,4 +116,6 @@ with gr.Blocks(title="모의 매매 비서") as demo:
     demo.load(lambda: _status(), None, status_out)
 
 if __name__ == "__main__":
-    demo.launch(share="google.colab" in sys.modules)
+    # Colab은 !python app.py 로 실행해도 COLAB_RELEASE_TAG 환경 변수가 있다
+    in_colab = "google.colab" in sys.modules or "COLAB_RELEASE_TAG" in os.environ
+    demo.launch(share=in_colab or os.environ.get("GRADIO_SHARE") == "1")
