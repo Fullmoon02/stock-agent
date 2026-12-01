@@ -5,14 +5,18 @@
 
 - 승인·거절, 다음 행동 선택은 채팅 메시지 안의 버튼(ChatMessage options)으로 받는다.
 - [실시간 감시 시작]을 누르면 gr.Timer가 1초마다 시세를 몇 초씩 진행하며 급등·급락을 감시한다.
+- 채팅의 공시·뉴스 링크는 /dummy/... 의 한국어 더미 기사 페이지로 연결된다 (FastAPI 경로).
 """
+import html
 import inspect
 import json
 import os
-import sys
 
 import gradio as gr
 import pandas as pd
+import uvicorn
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import HTMLResponse
 
 from agent.session import Session
 
@@ -52,7 +56,14 @@ def _info(live=False):
         state = " · ⏳ 선택 대기 중" + (" (감시 일시정지)" if live else "")
     elif live:
         state = f" · 🔴 실시간 감시 중 (남은 시나리오 {S.market.live_left}초)"
-    return f"**시연 시각 {S.market.now}** · {llm} · RAG: {S.rag.backend}{state}"
+    ticker = []
+    for code in S._watch_codes():
+        q = S.market.price_at_now(code)
+        if q:
+            arrow = "🔺" if q["change_rate"] > 0 else ("🔻" if q["change_rate"] < 0 else "")
+            ticker.append(f"{q['name']} **{q['price']:,}** {arrow}{q['change_rate']:+.2f}%")
+    return (f"**시연 시각 {S.market.now}** · {llm} · RAG: {S.rag.backend}{state}\n\n"
+            f"📈 " + " · ".join(ticker))
 
 
 def _tables():
@@ -117,12 +128,13 @@ def on_live_step(history, live):
                "[다음 시각 ▶]으로 30분 단위 진행을 이어갈 수 있습니다.")
         return (_chat(history, [msg]), _info(False), *_tables(), False, gr.Timer(active=False),
                 gr.Button("🚨 실시간 감시 시작", variant="secondary"))
-    if not out:  # 변화 없음: 시각 표시만 갱신
-        return (gr.skip(), _info(True)) + (gr.skip(),) * 6
+    if not out:  # 알림 없음: 시각·시세 줄과 보유 현황만 갱신
+        return (gr.skip(), _info(True), _holdings_df()) + (gr.skip(),) * 5
     return (_chat(history, out), _info(True), *_tables(), gr.skip(), gr.skip(), gr.skip())
 
 
-chat_kwargs = {"label": "모의 매매 비서", "height": 600}
+# group_consecutive_messages=False: 연달아 온 답변도 메시지 박스를 따로 그린다
+chat_kwargs = {"label": "모의 매매 비서", "height": 600, "group_consecutive_messages": False}
 if "type" in inspect.signature(gr.Chatbot.__init__).parameters:
     chat_kwargs["type"] = "messages"
 
@@ -161,7 +173,53 @@ with gr.Blocks(title="모의 매매 비서") as demo:
                trigger_mode="once", show_progress="hidden")
     demo.load(on_load, None, [chat, info, *tables])
 
+# ---------- 더미 기사 페이지 (한국어) ----------
+PAGE = """<!doctype html><html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>{title}</title>
+<style>body{{font-family:system-ui,'Malgun Gothic',sans-serif;max-width:720px;margin:40px auto;padding:0 20px;
+line-height:1.7;color:#222}} .note{{background:#fff4d6;border:1px solid #f0c36d;padding:12px 16px;border-radius:8px}}
+.meta{{color:#666;font-size:14px}} h1{{font-size:24px;margin:24px 0 8px}}</style></head><body>
+<div class="note">⚠ <b>시연용 더미 데이터</b>입니다. 실제 {kind}가 아니며, 모의 매매 비서 시연을 위해 만든 가상의 내용입니다.</div>
+<h1>{title}</h1><p class="meta">{meta}</p>{body}</body></html>"""
+
+
+def _page(kind, title, meta, body):
+    return HTMLResponse(PAGE.format(kind=kind, title=html.escape(title), meta=html.escape(meta), body=body))
+
+
+FIGURE_LABELS = {"new_shares": "신주 수(주)", "existing_shares": "기존 발행주식 수(주)", "issue_price": "발행가(원)",
+                 "amount": "금액(원)", "conversion_price": "전환가(원)", "contract_amount": "계약금액(원)",
+                 "revenue_ratio_pct": "매출액 대비(%)"}
+
+api = FastAPI()
+
+
+@api.get("/dummy/news/{news_id}")
+def news_page(news_id: str):
+    n = next((x for x in S.market.news if x["news_id"] == news_id), None)
+    if n is None:
+        raise HTTPException(404)
+    names = ", ".join(S.market.name(c) for c in n["stock_codes"].split("|") if c in S.market.stocks) or "시장 전체"
+    return _page("뉴스 기사", n["title"], f"{n['source']} · {n['published_at']} · 관련 종목: {names}",
+                 f"<p>{html.escape(n['summary'])}</p>")
+
+
+@api.get("/dummy/dart/{rcept_no}")
+def disclosure_page(rcept_no: str):
+    d = next((x for x in S.market.disclosures if x["rcept_no"] == rcept_no), None)
+    if d is None:
+        raise HTTPException(404)
+    figures = "".join(f"<li>{FIGURE_LABELS.get(k, k)}: {html.escape(f'{v:,}' if isinstance(v, int) else str(v))}</li>"
+                      for k, v in (d.get("figures") or {}).items())
+    body = f"<p>{html.escape(d['body'])}</p>" + (f"<h3>주요 수치</h3><ul>{figures}</ul>" if figures else "")
+    return _page("공시", d["title"], f"{d['corp_name']} ({d['stock_code']}) · {d['report_type']} · 접수일 {d['rcept_dt']}"
+                 f" · 접수번호 {d['rcept_no']}", body)
+
+
+app = gr.mount_gradio_app(api, demo, path="")
+
 if __name__ == "__main__":
-    # Colab은 !python app.py 로 실행해도 COLAB_RELEASE_TAG 환경 변수가 있다
-    in_colab = "google.colab" in sys.modules or "COLAB_RELEASE_TAG" in os.environ
-    demo.launch(share=in_colab or os.environ.get("GRADIO_SHARE") == "1")
+    # Colab에서는 proxyPort 링크로 접속한다 (Gradio 공유 링크는 쓰지 않음)
+    port = int(os.environ.get("PORT", 7860))
+    print(f"* Running on local URL: http://127.0.0.1:{port}", flush=True)
+    uvicorn.run(app, host="0.0.0.0", port=port, log_level="warning")

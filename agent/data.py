@@ -45,6 +45,11 @@ class Market:
         self.disclosures = _read_json("disclosures.json")
         self.news = _read_csv("news.csv")
         self.portfolio = _read_json("portfolio.json")
+        # 원본 링크(example.com)는 실제 페이지가 없으므로, 앱이 직접 보여 주는 한국어 더미 기사 페이지로 바꾼다
+        for d in self.disclosures:
+            d["source_url"], d["url"] = d["url"], f"/dummy/dart/{d['rcept_no']}"
+        for n in self.news:
+            n["source_url"], n["link"] = n["link"], f"/dummy/news/{n['news_id']}"
 
         # 30분 시세와 초단위 시세(ticks.csv)를 종목별 (시각, 가격) 목록 하나로 합친다
         points = {}

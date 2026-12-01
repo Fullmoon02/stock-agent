@@ -4,7 +4,10 @@ LLM이 있으면 LLM이 행동 도구(request_order 등) 하나를 고르고,
 종목·금액·수량·퍼센트 같은 숫자는 원문에서 다시 뽑아 검증한다 (원문 값 우선).
 LLM이 없거나 실패하면 규칙 기반 해석만 쓴다.
 
-intent 형식: {"type": order|rule|research|portfolio|clarify, ...}
+intent 형식: {"type": order|rule|research|portfolio|briefing|smalltalk|clarify, ...}
+
+일상 대화(smalltalk)는 종목명이나 주식 관련 말이 하나도 없을 때만 판단한다.
+('SK하이닉스'의 '하이', '감사보고서'의 '감사'가 인사로 잘못 잡히지 않게)
 """
 import re
 
@@ -16,8 +19,14 @@ RESEARCH_RE = re.compile(r"왜|이유|원인|무슨\s*일|공시|뉴스|소식|�
 PORTFOLIO_RE = re.compile(r"잔고|보유|포트폴리오|계좌|내\s*주식|평가")
 ALL_RE = re.compile(r"전부|전량|모두|다\s*팔")
 BRIEF_RE = re.compile(r"브리핑|시장\s*(상황|어때|요약)|장\s*어때|오늘\s*(시장|장)|요약해")
-GREET_RE = re.compile(r"^\s*(안녕|하이|hi|hello|ㅎㅇ|반가)|뭘?\s*(할\s*수|해\s*줄\s*수|도와)|누구|소개|도움말|사용법|help",
-                      re.I)
+# 주식 관련 말: 하나라도 있으면 일상 대화로 보지 않는다
+STOCK_RE = re.compile(r"주식|종목|주가|시세|공시|뉴스|매수|매도|사\s*줘|팔아|잔고|계좌|보유|규칙|손절|익절|"
+                      r"브리핑|시장|코스피|코스닥|%|\d+\s*(원|주|만)")
+INTRO_RE = re.compile(r"뭘?\s*(할\s*수|해\s*줄\s*수|도와)|누구|소개|도움말|사용법|기능|help", re.I)
+GREET_RE = re.compile(r"^\s*(안녕|ㅎㅇ|반가|하이(?!닉스)|hi\b|hello\b|헬로)", re.I)
+THANKS_RE = re.compile(r"고마워|고맙|감사(합니다|해요|해|드려요)|땡큐|thanks?\b|ㄳ|ㄱㅅ", re.I)
+CHAT_RE = re.compile(r"머\s*해|뭐\s*해|뭐\s*함|뭐\s*하냐|심심|기분|힘들|우울|피곤|졸려|잘\s*지내|밥\s*먹었|"
+                     r"오늘\s*어때|날씨|주말|ㅋㅋ|ㅎㅎ")
 
 
 def _amount(text):
@@ -61,8 +70,15 @@ def rule_parse(text, market):
     base = {"code": code, "ambiguous": len(codes) > 1}
     if not codes and BRIEF_RE.search(text):
         return {"type": "briefing"}
-    if not codes and GREET_RE.search(text):
+    small = not codes and not STOCK_RE.search(text)
+    if small and INTRO_RE.search(text):
         return {"type": "clarify", "intro": True}
+    if small and THANKS_RE.search(text):
+        return {"type": "smalltalk", "kind": "thanks"}
+    if small and GREET_RE.search(text):
+        return {"type": "smalltalk", "kind": "greet"}
+    if small and CHAT_RE.search(text):
+        return {"type": "smalltalk", "kind": "chat"}
     rf = _rule_fields(text)
     if rf:
         return {**base, "type": "rule", "rule_type": rf[0], "threshold_pct": rf[1], "sell_ratio": rf[2]}
@@ -76,6 +92,8 @@ def rule_parse(text, market):
                 "all": bool(side == "SELL" and ALL_RE.search(text))}
     if PORTFOLIO_RE.search(text):
         return {"type": "portfolio"}
+    if small:  # 주식과 관계없는 문장 → 일상 대화로 짧게 답하고 할 수 있는 일을 안내
+        return {"type": "smalltalk", "kind": "other"}
     return {"type": "clarify"}
 
 
@@ -148,7 +166,7 @@ def llm_parse(text, market, llm):
 
 def parse_intent(text, market, llm=None):
     rule = rule_parse(text, market)
-    if llm is None or rule["type"] == "briefing" or rule.get("intro"):  # 인사·브리핑은 LLM 없이 바로
+    if llm is None or rule["type"] in ("briefing", "smalltalk") or rule.get("intro"):  # 해석에 LLM이 필요 없음
         return {**rule, "parser": "rule"}
     try:
         it = llm_parse(text, market, llm)

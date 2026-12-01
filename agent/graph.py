@@ -6,6 +6,7 @@
                  └ 감시가 찾은 급등락이면 → 보고서 → 다음 행동 선택(interrupt) → 매도 주문서 / 규칙 / 보유
           → (브리핑) 계좌·시장 요약 → 손실 중인데 규칙 없는 종목이 있으면 행동 선택(interrupt)
           → (잔고) 보유 현황
+          → (일상 대화) 인사·감사는 정해진 답, 잡담은 LLM이 짧게 답하고 할 수 있는 일로 안내
 """
 import operator
 import time
@@ -33,6 +34,15 @@ INTRO = ("안녕하세요, **충동매매를 막는 모의 매매 비서**입니
 APPROVE_OPTIONS = [{"value": "approve", "label": "✅ 승인"}, {"value": "reject", "label": "❌ 거절"}]
 RULE_OPTIONS = [{"value": "approve", "label": "✅ 규칙 등록"}, {"value": "reject", "label": "❌ 등록 안 함"}]
 BAD_WORDS = ("하락", "약세", "우려", "부담", "급락", "유상증자", "전환사채", "소송", "경고", "적자")
+
+SMALLTALK_SYSTEM = ("너는 모의 주식 매매 비서 챗봇이다. 사용자의 일상적인 말에 친근하고 자연스럽게 한국어 1~2문장으로 "
+                    "짧게 답한다. 사용자의 말투에 맞춰 반말이나 존댓말을 쓴다. 실제 사람이라거나 실제로 무언가를 "
+                    "했다고 말하지 않는다. 종목 추천이나 매수·매도 권유는 하지 않는다.")
+SMALLTALK_FIXED = {
+    "greet": "안녕하세요! 😊 모의 매매 비서예요. 무엇을 도와드릴까요?",
+    "thanks": "도움이 되었다니 기뻐요! 😊 더 필요한 게 있으면 편하게 말씀해 주세요.",
+}
+SMALLTALK_HINT = "주식 이야기도 언제든 해 주세요. 예: \"시장 브리핑해줘\", \"내 잔고 보여줘\", \"뭐 할 수 있어?\""
 
 HELP = ("요청을 이해하지 못했습니다. 이렇게 말해 보세요.\n"
         "- 삼성전자 50만원어치 사줘\n- 카카오 -5%면 절반 팔아줘\n- 가상테마주 왜 올랐어?\n- 내 잔고 보여줘")
@@ -80,13 +90,30 @@ def build_graph(tools, llm=None):
 
     def route_intent(state):
         return {"order": "quote", "rule": "rule_preview", "research": "research_step",
-                "portfolio": "portfolio", "briefing": "briefing"}.get(state["intent"]["type"], "clarify")
+                "portfolio": "portfolio", "briefing": "briefing",
+                "smalltalk": "smalltalk"}.get(state["intent"]["type"], "clarify")
 
     def clarify(state):
         it = state["intent"]
         if it.get("intro"):
             return {"replies": [INTRO]}
         return {"replies": [it.get("question") or HELP]}
+
+    # ---------- 일상 대화 ----------
+    def smalltalk(state):
+        it, text = state["intent"], state.get("text", "")
+        if it.get("kind") in SMALLTALK_FIXED:
+            return {"replies": [SMALLTALK_FIXED[it["kind"]]]}
+        reply = None
+        if llm is not None:
+            try:
+                reply = llm.chat([{"role": "system", "content": SMALLTALK_SYSTEM},
+                                  {"role": "user", "content": text}], max_tokens=160)["content"].strip()
+            except Exception as e:
+                print(f"[LLM] 일반 대화 처리 실패: {e}")
+        if not reply:
+            reply = "저는 주식 모의투자를 도와드리는 AI 비서예요 😊"
+        return {"replies": [f"{reply}\n\n{SMALLTALK_HINT}"]}
 
     # ---------- 주문 ----------
     def quote(state):
@@ -264,14 +291,17 @@ def build_graph(tools, llm=None):
         plan = plan_for(it)
         remaining = [p for p in plan if p[0] not in called]
         choice = None
-        if llm is not None and remaining:
+        # 시간 제한은 LLM 선택에만 건다. 넘으면 남은 도구는 정해진 순서로 빠르게 마저 호출한다
+        # (CPU에서 LLM이 느려도 공시·뉴스 검색을 건너뛰지 않게)
+        in_time = time.time() - t0 <= s["research"]["timeout_seconds"]
+        if llm is not None and remaining and in_time:
             try:
                 c = llm_choose(it, steps, plan)
             except Exception as e:
                 print(f"[LLM] 도구 선택 실패, 순서대로 진행: {e}")
                 c = None
             looked = called & {"search_disclosure", "get_news"}
-            if c == "finish" and looked:
+            if c == "finish" and looked and not it.get("alert"):  # 급등락 보고서는 공시·뉴스를 모두 본다
                 remaining = []
             elif c not in (None, "finish") and c[0] not in called:
                 choice = c
@@ -285,7 +315,6 @@ def build_graph(tools, llm=None):
                 result = {"error": str(e)}
             steps.append({"tool": name, "args": args, "result": result})
         done = (choice is None or len(steps) >= s["research"]["max_iterations"]
-                or time.time() - t0 > s["research"]["timeout_seconds"]
                 or not [p for p in plan if p[0] not in {st["tool"] for st in steps}])
         return {"steps": steps, "t0": t0, "research_done": done}
 
@@ -334,12 +363,10 @@ def build_graph(tools, llm=None):
         replies = ["\n".join(lines)]
         if not alert:
             return {"replies": replies}
-        if not acct:
-            replies.append(f"{josa(title, '은', '는')} 보유하지 않은 종목이라 지금 해야 할 일은 없습니다. "
-                           f"{alert['word']} 직후 따라 사거나 파는 것은 충동매매가 되기 쉬워요. 거래하고 싶다면 "
-                           "직접 말씀해 주세요. 주문서에서 위험 점검을 먼저 보여 드립니다.")
-            return {"replies": replies}
-        p = alert_proposal(it["code"], alert, acct, discl, news)
+        if acct:
+            p = alert_proposal(it["code"], alert, acct, discl, news)
+        else:
+            p = buy_proposal(it["code"], alert, discl, news)
         return {"replies": replies + [p["text"]], "proposal": p}
 
     # ---------- 다음 행동 제안 ----------
@@ -369,6 +396,35 @@ def build_graph(tools, llm=None):
         return {"value": f"sell_{qty}", "label": label,
                 "intent": {"type": "order", "code": code, "side": "SELL", "qty": qty, "source": "USER",
                            "reason": why}}
+
+    def buy_proposal(code, alert, discl, news):
+        """보유하지 않은 관심 종목: 매수할지 말지 묻는다. 기본 제안은 '사지 않음'(추격 매수 방지)."""
+        name, word = market.name(code), alert["word"]
+        price = market.price_at_now(code)["price"]
+        risky = [d["report_type"] for d in discl if d["report_type"] in s["risk"]["risk_report_types"]]
+        if word == "급등":
+            view = "보유하지 않은 종목이 짧은 시간에 급등했습니다. 급등 직후 따라 사는 추격 매수는 충동매매가 되기 쉬워요."
+        else:
+            view = "보유하지 않은 종목이 짧은 시간에 급락했습니다. 떨어졌다고 바로 사는 것도 근거 없는 매매가 되기 쉬워요."
+        if market.stocks[code]["invest_warning"] == "Y":
+            view += " 이 종목은 투자경고 종목입니다."
+        if risky:
+            view += f" 최근 위험 공시({', '.join(dict.fromkeys(risky))})가 있습니다."
+        view += " 사더라도 주문서에서 위험 점검을 한 번 더 보여 드립니다."
+        why = f"{word} 보고서 확인 후 선택 ({alert['detail']})"
+        opts = []
+        for amount in (500_000, 1_000_000):
+            if amount >= price:
+                label = f"🧾 매수 주문서 ({amount // 10_000}만원어치, 약 {amount // price:,}주)"
+                opts.append({"value": f"buy_{amount}", "label": label,
+                             "intent": {"type": "order", "code": code, "side": "BUY", "amount": amount,
+                                        "source": "USER", "reason": why + f", {amount // 10_000}만원어치 매수"}})
+        opts.append({"value": "skip", "label": "🙅 사지 않음 · 제안",
+                     "reply": f"{josa(name, '을', '를')} 사지 않았습니다. 아무 주문도 하지 않았고 감시는 이어집니다."})
+        lines = [f"**다음 행동을 골라 주세요** ({name}, 보유하지 않음)", f"- 에이전트 의견: {view}",
+                 "- 매수를 골라도 바로 체결되지 않습니다. 주문서를 확인하고 한 번 더 승인해야 해요.",
+                 f"_{disclaimer}_"]
+        return {"text": "\n".join(lines), "options": opts}
 
     def alert_proposal(code, alert, acct, discl, news):
         """보고서 뒤에 붙는 다음 행동 선택지. 규칙 기반 의견 + 선택지 하나에 '제안' 표시."""
@@ -495,11 +551,12 @@ def build_graph(tools, llm=None):
                      ("preview", preview), ("rule_preview", rule_preview), ("approval", approval),
                      ("execute", execute), ("reject", reject), ("research_step", research_step),
                      ("answer", answer), ("portfolio", portfolio), ("briefing", briefing),
-                     ("propose", propose)]:
+                     ("propose", propose), ("smalltalk", smalltalk)]:
         g.add_node(name, fn)
     g.add_edge(START, "parse")
     g.add_conditional_edges("parse", route_intent,
-                            ["quote", "rule_preview", "research_step", "portfolio", "clarify", "briefing"])
+                            ["quote", "rule_preview", "research_step", "portfolio", "clarify", "briefing",
+                             "smalltalk"])
     g.add_conditional_edges("quote", lambda st: END if st.get("stop") else "risk", ["risk", END])
     g.add_conditional_edges("risk", lambda st: END if st.get("stop") else "preview", ["preview", END])
     g.add_conditional_edges("preview", lambda st: END if st.get("stop") else "approval", ["approval", END])
@@ -511,6 +568,6 @@ def build_graph(tools, llm=None):
     for n in ("answer", "briefing"):
         g.add_conditional_edges(n, lambda st: "propose" if st.get("proposal") else END, ["propose", END])
     g.add_conditional_edges("propose", lambda st: st["after"], ["quote", "rule_preview", END])
-    for n in ("execute", "reject", "portfolio", "clarify"):
+    for n in ("execute", "reject", "portfolio", "clarify", "smalltalk"):
         g.add_edge(n, END)
     return g.compile(checkpointer=InMemorySaver())
