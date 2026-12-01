@@ -3,6 +3,8 @@
 요청 해석 → (주문) 시세·수량 → 위험 점검 → 주문서 → 승인 대기(interrupt) → 모의 체결 / 거절 기록
           → (규칙) 규칙 미리보기 → 승인 대기 → 등록
           → (조사) 도구 선택 반복 → 근거 요약 또는 원인 미확인 안내
+                 └ 감시가 찾은 급등락이면 → 보고서 → 다음 행동 선택(interrupt) → 매도 주문서 / 규칙 / 보유
+          → (브리핑) 계좌·시장 요약 → 손실 중인데 규칙 없는 종목이 있으면 행동 선택(interrupt)
           → (잔고) 보유 현황
 """
 import operator
@@ -16,6 +18,21 @@ from langgraph.types import interrupt
 from .data import josa
 from .parser import parse_intent
 from .tools import RESEARCH_TOOL_SPECS, ToolError
+
+INTRO = ("안녕하세요, **충동매매를 막는 모의 매매 비서**입니다.\n"
+         "실제 계좌와 연결되지 않은 **가상 장부**에서만 거래하고, 매수·매도를 추천하지 않습니다. "
+         "주문 전에 위험을 점검하고, 버튼으로 승인을 받은 뒤에만 체결합니다.\n\n"
+         "**이런 걸 도와드려요**\n"
+         "- 🧾 **주문서**: \"삼성전자 50만원어치 사줘\" → 수량 계산, 위험 점검(비중·투자경고·위험 공시), 승인 후 모의 체결\n"
+         "- 🛡 **손절·익절 규칙**: \"카카오 -5%면 절반 팔아줘\" → 조건이 되면 매도 주문서를 보여 드리고 다시 승인을 받아요\n"
+         "- 🔎 **원인 조사**: \"가상테마주 왜 올랐어?\" → 공시(RAG)와 뉴스를 찾아 근거와 함께 요약\n"
+         "- 📋 **잔고·브리핑**: \"내 잔고 보여줘\", \"시장 브리핑해줘\"\n"
+         "- 🚨 **실시간 감시**: [실시간 감시 시작]을 누르면 초단위 시세를 지켜보다가 급등·급락이 나오면 "
+         "보고서를 쓰고 다음 행동을 여쭤봐요")
+
+APPROVE_OPTIONS = [{"value": "approve", "label": "✅ 승인"}, {"value": "reject", "label": "❌ 거절"}]
+RULE_OPTIONS = [{"value": "approve", "label": "✅ 규칙 등록"}, {"value": "reject", "label": "❌ 등록 안 함"}]
+BAD_WORDS = ("하락", "약세", "우려", "부담", "급락", "유상증자", "전환사채", "소송", "경고", "적자")
 
 HELP = ("요청을 이해하지 못했습니다. 이렇게 말해 보세요.\n"
         "- 삼성전자 50만원어치 사줘\n- 카카오 -5%면 절반 팔아줘\n- 가상테마주 왜 올랐어?\n- 내 잔고 보여줘")
@@ -38,6 +55,8 @@ class State(TypedDict, total=False):
     steps: list
     t0: float
     research_done: bool
+    proposal: dict
+    after: str
     replies: Annotated[list, operator.add]
 
 
@@ -61,10 +80,13 @@ def build_graph(tools, llm=None):
 
     def route_intent(state):
         return {"order": "quote", "rule": "rule_preview", "research": "research_step",
-                "portfolio": "portfolio"}.get(state["intent"]["type"], "clarify")
+                "portfolio": "portfolio", "briefing": "briefing"}.get(state["intent"]["type"], "clarify")
 
     def clarify(state):
-        return {"replies": [state["intent"].get("question") or HELP]}
+        it = state["intent"]
+        if it.get("intro"):
+            return {"replies": [INTRO]}
+        return {"replies": [it.get("question") or HELP]}
 
     # ---------- 주문 ----------
     def quote(state):
@@ -134,7 +156,7 @@ def build_graph(tools, llm=None):
         if state["evidence"]:
             lines.append("- 근거 공시:")
             lines += [f"  - [{e['title']}]({e['url']}) ({e['rcept_dt']})" for e in state["evidence"]]
-        lines += ["", "[승인]하면 가상 장부에 모의 체결되고, [거절]하면 아무 주문도 실행하지 않습니다.",
+        lines += ["", "아래 **✅ 승인** 버튼을 누르면 가상 장부에 모의 체결되고, **❌ 거절** 버튼을 누르면 아무 주문도 실행하지 않습니다.",
                   f"_{disclaimer}_"]
         return {"order_id": res["order_id"], "replies": ["\n".join(lines)]}
 
@@ -168,7 +190,7 @@ def build_graph(tools, llm=None):
             lines.append(f"- 지금: {q['price']:,}원 (평단가 대비 {(q['price'] - base) / base * 100:+.1f}%)")
         except ToolError:
             lines.append("- 지금: 시세를 확인하지 못했습니다.")
-        lines += ["", "[승인]하면 규칙을 등록합니다. 조건이 충족돼도 바로 팔지 않고, 매도 주문서를 다시 보여 드립니다.",
+        lines += ["", "아래 **✅ 규칙 등록** 버튼을 누르면 규칙을 저장합니다. 조건이 충족돼도 바로 팔지 않고, 매도 주문서를 다시 보여 드립니다.",
                   f"_{disclaimer}_"]
         rule = {"code": code, "rule_type": rule_type, "threshold_pct": th, "base_price": base, "sell_ratio": ratio}
         return {"rule": rule, "replies": ["\n".join(lines)]}
@@ -176,14 +198,15 @@ def build_graph(tools, llm=None):
     # ---------- 승인 ----------
     def approval(state):
         kind = "rule" if state["intent"]["type"] == "rule" else "order"
-        decision = interrupt({"kind": kind, "order_id": state.get("order_id")})
+        decision = interrupt({"kind": kind, "order_id": state.get("order_id"),
+                              "options": RULE_OPTIONS if kind == "rule" else APPROVE_OPTIONS})
         return {"decision": "approve" if decision == "approve" else "reject"}
 
     def execute(state):
         it = state["intent"]
         if it["type"] == "rule":
             r = tools.register_rule(**state["rule"])
-            return {"replies": [f"규칙을 등록했습니다 (#{r['rule_id']}). [다음 시각 ▶]으로 시세를 진행하면 조건을 확인합니다."]}
+            return {"replies": [f"규칙을 등록했습니다 (#{r['rule_id']}). 실시간 감시나 [다음 시각 ▶]으로 시세가 움직이면 조건을 확인합니다."]}
         oid = state["order_id"]
         try:
             f = tools.place_order(order_id=oid, reason=it.get("reason") or state.get("text", ""),
@@ -275,12 +298,22 @@ def build_graph(tools, llm=None):
         news = [n for st in steps if st["tool"] == "get_news" and isinstance(st["result"], list)
                 for n in st["result"]]
         title = market.name(it["code"]) if it.get("code") else "공시 검색"
-        lines = [f"**{title} 조사 결과** ({market.now})"]
+        alert = it.get("alert")
+        if alert:
+            lines = [f"**🚨 {title} {alert['word']} 보고서** ({market.now})", f"- 감지: {alert['detail']}"]
+        else:
+            lines = [f"**{title} 조사 결과** ({market.now})"]
         if q:
             lines.append(f"- 현재가 {q['price']:,}원, 전일 대비 {q['change_rate']:+.2f}%")
+        acct = account(it["code"]) if alert else None
+        if acct:
+            lines.append(f"- 내 계좌: {acct['qty']:,}주 보유, 평단가 {acct['avg']:,.0f}원, 평가손익 "
+                         f"{acct['pnl']:+,.0f}원 ({acct['pnl_pct']:+.1f}%), 비중 {acct['weight']:.1%}")
+        elif alert:
+            lines.append("- 내 계좌: 보유하지 않은 관심 종목입니다.")
         if not discl and not news:
             lines += ["", f"최근 {s['risk']['disclosure_lookback_days']}일 공시와 뉴스에서 원인을 확인하지 못했습니다. "
-                          "추측하지 않으며, 근거가 없어 행동 제안도 하지 않습니다."]
+                          + ("원인을 추측하지 않습니다." if alert else "추측하지 않으며, 근거가 없어 행동 제안도 하지 않습니다.")]
         else:
             summary = None
             if llm is not None:
@@ -298,7 +331,142 @@ def build_graph(tools, llm=None):
             lines += [f"- 공시 {d['rcept_dt']} [{d['title']}]({d['url']})" for d in discl]
             lines += [f"- 뉴스 {n['published_at']} [{n['title']}]({n['link']}) · {n['source']}" for n in news]
         lines += ["", "조사에 쓴 도구: " + (" → ".join(st["tool"] for st in steps) or "없음"), f"_{disclaimer}_"]
-        return {"replies": ["\n".join(lines)]}
+        replies = ["\n".join(lines)]
+        if not alert:
+            return {"replies": replies}
+        if not acct:
+            replies.append(f"{josa(title, '은', '는')} 보유하지 않은 종목이라 지금 해야 할 일은 없습니다. "
+                           f"{alert['word']} 직후 따라 사거나 파는 것은 충동매매가 되기 쉬워요. 거래하고 싶다면 "
+                           "직접 말씀해 주세요. 주문서에서 위험 점검을 먼저 보여 드립니다.")
+            return {"replies": replies}
+        p = alert_proposal(it["code"], alert, acct, discl, news)
+        return {"replies": replies + [p["text"]], "proposal": p}
+
+    # ---------- 다음 행동 제안 ----------
+    def account(code):
+        holdings = ledger.holdings()
+        h = holdings.get(code)
+        if not h:
+            return None
+        total = ledger.cash() + sum(x["qty"] * market.price_at_now(c)["price"] for c, x in holdings.items())
+        price = market.price_at_now(code)["price"]
+        return {"qty": h["qty"], "avg": h["avg_price"], "price": price,
+                "pnl": (price - h["avg_price"]) * h["qty"],
+                "pnl_pct": (price - h["avg_price"]) / h["avg_price"] * 100,
+                "weight": h["qty"] * price / total}
+
+    def has_rule(code):
+        return any(r["code"] == code for r in ledger.rules(active_only=True))
+
+    def stop_rule_option(code, acct, label):
+        th = -5.0 if acct["pnl_pct"] > -4 else float(int(acct["pnl_pct"]) - 3)  # 지금 가격보다 아래에 하한선
+        trigger = acct["avg"] * (1 + th / 100)
+        return {"value": "rule", "label": f"{label} ({trigger:,.0f}원 이하면 절반 매도)",
+                "intent": {"type": "rule", "code": code, "rule_type": "STOP_LOSS", "threshold_pct": th,
+                           "sell_ratio": 0.5}}
+
+    def sell_option(code, qty, label, why):
+        return {"value": f"sell_{qty}", "label": label,
+                "intent": {"type": "order", "code": code, "side": "SELL", "qty": qty, "source": "USER",
+                           "reason": why}}
+
+    def alert_proposal(code, alert, acct, discl, news):
+        """보고서 뒤에 붙는 다음 행동 선택지. 규칙 기반 의견 + 선택지 하나에 '제안' 표시."""
+        name, word = market.name(code), alert["word"]
+        text_all = " ".join([d["title"] + d["body"] for d in discl] + [n["title"] + n["summary"] for n in news])
+        bad = (any(w in text_all for w in BAD_WORDS)
+               or any(d["report_type"] in s["risk"]["risk_report_types"] for d in discl))
+        over = acct["weight"] > s["risk"]["max_weight"]
+        if word == "급락" and bad:
+            view = (f"악재로 볼 수 있는 근거(공시·뉴스)가 확인됐습니다. 평가손익은 {acct['pnl_pct']:+.1f}%입니다. "
+                    "원인이 실적이나 업황에 관한 것이면 비중을 줄일지 검토해 볼 만합니다.")
+            pick = "sell_half"
+        elif word == "급락":
+            view = ("원인이 확인되지 않은 단기 급락입니다. 근거 없이 바로 파는 것은 충동매매가 될 수 있어요. "
+                    "팔지 않고 하한선(손절 규칙)을 정해 두면, 더 떨어질 때 매도 주문서로 다시 여쭤봅니다.")
+            pick = "rule"
+            if has_rule(code):
+                view += " 이미 손절 규칙이 있어 그 기준에 닿으면 매도 주문서로 다시 여쭤봅니다."
+                pick = "hold"
+        else:
+            view = (f"짧은 시간에 크게 올랐습니다 (평가손익 {acct['pnl_pct']:+.1f}%). 급등 직후에는 변동이 큽니다. "
+                    "일부 이익을 실현하거나 그대로 두는 것 모두 가능합니다.")
+            pick = "sell_half" if over else "hold"
+        if over:
+            view += f" 이 종목 비중이 {acct['weight']:.1%}로 한도({s['risk']['max_weight']:.0%})를 넘습니다."
+        half = acct["qty"] // 2
+        why = f"{word} 보고서 확인 후 선택 ({alert['detail']})"
+        opts = []
+        if half >= 1:
+            opts.append(("sell_half", sell_option(code, half, f"📉 절반 매도 주문서 ({half:,}주)", why + ", 절반 매도")))
+        opts.append(("sell_all", sell_option(code, acct["qty"], f"📉 전량 매도 주문서 ({acct['qty']:,}주)",
+                                             why + ", 전량 매도")))
+        if word == "급락" and not has_rule(code):
+            opts.append(("rule", stop_rule_option(code, acct, "🛡 손절 규칙 등록")))
+        opts.append(("hold", {"value": "hold", "label": "✋ 계속 보유",
+                              "reply": f"{josa(name, '을', '를')} 계속 보유합니다. 아무 주문도 하지 않았고 감시는 이어집니다."}))
+        for key, o in opts:
+            if key == pick:
+                o["label"] += " · 제안"
+        lines = [f"**다음 행동을 골라 주세요** ({name})", f"- 에이전트 의견: {view}",
+                 "- 어느 것을 골라도 바로 체결되지 않습니다. 매도는 주문서를 한 번 더 승인해야 해요.",
+                 f"_{disclaimer}_"]
+        return {"text": "\n".join(lines), "options": [o for _, o in opts]}
+
+    def propose(state):
+        p = state["proposal"]
+        choice = interrupt({"kind": "action",
+                            "options": [{"value": o["value"], "label": o["label"]} for o in p["options"]]})
+        opt = next((o for o in p["options"] if o["value"] == choice), p["options"][-1])
+        if opt.get("intent"):
+            nxt = "quote" if opt["intent"]["type"] == "order" else "rule_preview"
+            return {"intent": opt["intent"], "proposal": None, "after": nxt}
+        return {"proposal": None, "after": END, "replies": [opt.get("reply", "알겠습니다.")]}
+
+    # ---------- 브리핑 (에이전트가 먼저 말하기) ----------
+    def briefing(state):
+        replies = [INTRO] if state["intent"].get("intro") else []
+        holdings = ledger.holdings()
+        watchlist = s["watch"].get("watchlist", [])
+        cash = ledger.cash()
+        rows, total, cost = [], cash, 0
+        for code, h in holdings.items():
+            q = market.price_at_now(code)
+            total += h["qty"] * q["price"]
+            cost += h["qty"] * h["avg_price"]
+            rows.append((code, h, q))
+        lines = [f"**📋 {market.now} 브리핑**",
+                 f"- 총자산 {total:,}원 (예수금 {cash:,}원), 평가손익 {total - cash - cost:+,.0f}원"]
+        for code, h, q in rows:
+            pnl = (q["price"] - h["avg_price"]) / h["avg_price"] * 100
+            rule = " · 🛡 규칙 있음" if has_rule(code) else ""
+            lines.append(f"- {market.name(code)}: {q['price']:,}원 (오늘 {q['change_rate']:+.2f}%), "
+                         f"평단 대비 {pnl:+.1f}%, 비중 {h['qty'] * q['price'] / total:.1%}{rule}")
+        th = s["watch"]["surge_threshold_pct"]
+        for code in watchlist:
+            q = market.price_at_now(code)
+            if q and code not in holdings:
+                big = f" · ±{th:.0f}% 넘는 큰 변동" if abs(q["change_rate"]) >= th else ""
+                warn = " · ⚠ 투자경고 종목" if market.stocks[code]["invest_warning"] == "Y" else ""
+                lines.append(f"- 관심 종목 {market.name(code)}: {q['price']:,}원 (오늘 {q['change_rate']:+.2f}%){big}{warn}")
+        mine = set(holdings) | set(watchlist)
+        news = [n for n in market.news if n["published_at"][:10] == market.today and n["published_at"] <= market.now
+                and set(n["stock_codes"].split("|")) & mine]
+        if news:
+            lines.append("- 오늘 관련 뉴스: " + " / ".join(f"[{n['title']}]({n['link']})" for n in news[-3:]))
+        # 손실 중인데 하한선(손절 규칙)이 없는 종목이 있으면 에이전트가 먼저 행동을 제안한다
+        weak = sorted(((c, account(c)) for c, _, _ in rows if not has_rule(c)), key=lambda x: x[1]["pnl_pct"])
+        weak = [x for x in weak if x[1]["pnl_pct"] <= -3]
+        if not weak:
+            lines += ["", "지금 바로 챙길 일은 없습니다. 무엇을 도와드릴까요?"]
+            return {"replies": replies + ["\n".join(lines)]}
+        code, acct = weak[0]
+        name = market.name(code)
+        lines += ["", f"⚠ **{josa(name, '은', '는')}** 평단가 대비 {acct['pnl_pct']:+.1f}% ({acct['pnl']:+,.0f}원)인데 "
+                      "손절 규칙이 없습니다. 더 떨어질 때 감정적으로 팔지 않도록 하한선을 미리 정해 둘까요?"]
+        opts = [stop_rule_option(code, acct, f"🛡 {name} 손절 규칙 만들기"),
+                {"value": "skip", "label": "괜찮아요", "reply": "알겠습니다. 규칙 없이 지켜보겠습니다."}]
+        return {"replies": replies + ["\n".join(lines)], "proposal": {"options": opts}}
 
     # ---------- 잔고 ----------
     def portfolio(state):
@@ -326,11 +494,12 @@ def build_graph(tools, llm=None):
     for name, fn in [("parse", parse), ("clarify", clarify), ("quote", quote), ("risk", risk),
                      ("preview", preview), ("rule_preview", rule_preview), ("approval", approval),
                      ("execute", execute), ("reject", reject), ("research_step", research_step),
-                     ("answer", answer), ("portfolio", portfolio)]:
+                     ("answer", answer), ("portfolio", portfolio), ("briefing", briefing),
+                     ("propose", propose)]:
         g.add_node(name, fn)
     g.add_edge(START, "parse")
     g.add_conditional_edges("parse", route_intent,
-                            ["quote", "rule_preview", "research_step", "portfolio", "clarify"])
+                            ["quote", "rule_preview", "research_step", "portfolio", "clarify", "briefing"])
     g.add_conditional_edges("quote", lambda st: END if st.get("stop") else "risk", ["risk", END])
     g.add_conditional_edges("risk", lambda st: END if st.get("stop") else "preview", ["preview", END])
     g.add_conditional_edges("preview", lambda st: END if st.get("stop") else "approval", ["approval", END])
@@ -339,6 +508,9 @@ def build_graph(tools, llm=None):
                             ["execute", "reject"])
     g.add_conditional_edges("research_step", lambda st: "answer" if st["research_done"] else "research_step",
                             ["research_step", "answer"])
-    for n in ("execute", "reject", "answer", "portfolio", "clarify"):
+    for n in ("answer", "briefing"):
+        g.add_conditional_edges(n, lambda st: "propose" if st.get("proposal") else END, ["propose", END])
+    g.add_conditional_edges("propose", lambda st: st["after"], ["quote", "rule_preview", END])
+    for n in ("execute", "reject", "portfolio", "clarify"):
         g.add_edge(n, END)
     return g.compile(checkpointer=InMemorySaver())

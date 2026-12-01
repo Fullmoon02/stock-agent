@@ -55,7 +55,7 @@ class Tools:
         days = days or self.s["risk"]["disclosure_lookback_days"]
         since = since_date(self.market.today, days)
         rows = [n for n in self.market.news
-                if code in n["stock_codes"].split("|") and since <= n["published_at"][:10] <= self.market.today]
+                if code in n["stock_codes"].split("|") and since <= n["published_at"][:10] and n["published_at"] <= self.market.now]
         rows.sort(key=lambda n: n["published_at"], reverse=True)
         return rows[:3]
 

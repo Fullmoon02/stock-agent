@@ -15,6 +15,9 @@ SELL_RE = re.compile(r"팔아|팔래|팔고\s*싶|매도|정리해")
 RESEARCH_RE = re.compile(r"왜|이유|원인|무슨\s*일|공시|뉴스|소식|알려\s*줘")
 PORTFOLIO_RE = re.compile(r"잔고|보유|포트폴리오|계좌|내\s*주식|평가")
 ALL_RE = re.compile(r"전부|전량|모두|다\s*팔")
+BRIEF_RE = re.compile(r"브리핑|시장\s*(상황|어때|요약)|장\s*어때|오늘\s*(시장|장)|요약해")
+GREET_RE = re.compile(r"^\s*(안녕|하이|hi|hello|ㅎㅇ|반가)|뭘?\s*(할\s*수|해\s*줄\s*수|도와)|누구|소개|도움말|사용법|help",
+                      re.I)
 
 
 def _amount(text):
@@ -56,6 +59,10 @@ def rule_parse(text, market):
     codes = market.find_codes(text)
     code = codes[0] if len(codes) == 1 else None
     base = {"code": code, "ambiguous": len(codes) > 1}
+    if not codes and BRIEF_RE.search(text):
+        return {"type": "briefing"}
+    if not codes and GREET_RE.search(text):
+        return {"type": "clarify", "intro": True}
     rf = _rule_fields(text)
     if rf:
         return {**base, "type": "rule", "rule_type": rf[0], "threshold_pct": rf[1], "sell_ratio": rf[2]}
@@ -141,7 +148,7 @@ def llm_parse(text, market, llm):
 
 def parse_intent(text, market, llm=None):
     rule = rule_parse(text, market)
-    if llm is None:
+    if llm is None or rule["type"] == "briefing" or rule.get("intro"):  # 인사·브리핑은 LLM 없이 바로
         return {**rule, "parser": "rule"}
     try:
         it = llm_parse(text, market, llm)

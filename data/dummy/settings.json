@@ -1,14 +1,27 @@
 {
   "demo_date": "2026-12-14",
   "risk": {
-    "max_weight": 0.30,
+    "max_weight": 0.3,
     "disclosure_lookback_days": 30,
-    "risk_report_types": ["유상증자", "전환사채", "신주인수권부사채", "투자경고"]
+    "risk_report_types": [
+      "유상증자",
+      "전환사채",
+      "신주인수권부사채",
+      "투자경고"
+    ]
   },
   "watch": {
     "surge_threshold_pct": 5.0,
-    "watchlist": ["999003"],
-    "tick_minutes": 30
+    "watchlist": [
+      "999003"
+    ],
+    "tick_minutes": 30,
+    "live": {
+      "step_seconds": 5,
+      "window_seconds": 60,
+      "spike_pct": 2.0,
+      "cooldown_seconds": 300
+    }
   },
   "trade": {
     "fee_rate": 0.00015,
